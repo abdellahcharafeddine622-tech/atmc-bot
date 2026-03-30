@@ -1,0 +1,588 @@
+worker: python bot.py
+
+python-telegram-bot==20.7
+requests==2.31.0
+
+"""
+ATMC Telegram Bot v2
+Works with: abdellahcharafeddine622-tech/abdelh → abdelk.json
+JSON structure: { news:[], podcasts:[], videos:[], photos:[], stats:{}, ticker:[] }
+"""
+
+import os, json, uuid, base64, logging, requests
+from datetime import datetime
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ConversationHandler, filters, ContextTypes
+)
+
+# ── CONFIG ─────────────────────────────────────────────────────────────────────
+BOT_TOKEN    = os.environ["BOT_TOKEN"]
+ADMIN_IDS    = [int(x) for x in os.environ["ADMIN_IDS"].split(",")]
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPO  = os.environ["GITHUB_REPO"]           # e.g. "abdellahcharafeddine622-tech/abdelh"
+GITHUB_BRANCH= os.environ.get("GITHUB_BRANCH", "main")
+JSON_FILE    = os.environ.get("JSON_FILE", "abdelk.json")   # your JSON file name
+
+logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
+log = logging.getLogger(__name__)
+
+# ── STATES ─────────────────────────────────────────────────────────────────────
+(
+    MENU,
+    # Add post
+    ADD_TYPE, ADD_TITLE, ADD_DESC, ADD_PICTURE, ADD_AUTHOR, ADD_EXTRA, ADD_CONFIRM,
+    # Edit
+    EDIT_TYPE_SELECT, EDIT_ITEM_SELECT, EDIT_FIELD_SELECT, EDIT_VALUE,
+    # Delete
+    DEL_TYPE_SELECT, DEL_ITEM_SELECT,
+    # Ticker
+    TICKER_ACTION,
+    # Stats
+    STATS_FIELD, STATS_VALUE,
+) = range(18)
+
+# ── GITHUB API ─────────────────────────────────────────────────────────────────
+GH = "https://api.github.com"
+
+def gh_headers():
+    return {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+
+def gh_get(path):
+    r = requests.get(f"{GH}/repos/{GITHUB_REPO}/contents/{path}", headers=gh_headers())
+    if r.status_code == 404: return None, None
+    r.raise_for_status()
+    d = r.json()
+    return base64.b64decode(d["content"]).decode("utf-8"), d["sha"]
+
+def gh_put(path, content, msg, sha=None):
+    body = {"message": msg, "content": base64.b64encode(content.encode()).decode(), "branch": GITHUB_BRANCH}
+    if sha: body["sha"] = sha
+    r = requests.put(f"{GH}/repos/{GITHUB_REPO}/contents/{path}", headers=gh_headers(), json=body)
+    r.raise_for_status()
+
+def gh_upload_img(img_bytes, filename):
+    path = f"images/{filename}"
+    _, sha = gh_get(path)
+    body = {"message": f"img: {filename}", "content": base64.b64encode(img_bytes).decode(), "branch": GITHUB_BRANCH}
+    if sha: body["sha"] = sha
+    r = requests.put(f"{GH}/repos/{GITHUB_REPO}/contents/{path}", headers=gh_headers(), json=body)
+    r.raise_for_status()
+    # Return raw CDN URL for GitHub
+    return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/images/{filename}"
+
+# ── DATA HELPERS ───────────────────────────────────────────────────────────────
+def load_json():
+    content, sha = gh_get(JSON_FILE)
+    if content is None:
+        default = {"news":[],"podcasts":[],"videos":[],"photos":[],"stats":{"members":20,"episodes":0,"posts":0},"ticker":[]}
+        return default, None
+    return json.loads(content), sha
+
+def save_json(data, sha, msg):
+    gh_put(JSON_FILE, json.dumps(data, ensure_ascii=False, indent=2), msg, sha)
+
+def update_stats(data):
+    data.setdefault("stats", {})
+    data["stats"]["posts"]    = len(data.get("news",[])) + len(data.get("photos",[]))
+    data["stats"]["episodes"] = len(data.get("podcasts",[]))
+    return data
+
+def now_date():
+    months = ["","يناير","فبراير","مارس","أبريل","مايو","يونيو","يوليو","أغسطس","سبتمبر","أكتوبر","نوفمبر","ديسمبر"]
+    d = datetime.now()
+    return f"{d.day} {months[d.month]} {d.year}"
+
+def make_id():
+    return uuid.uuid4().hex[:8]
+
+# ── KEYBOARDS ──────────────────────────────────────────────────────────────────
+def main_kb():
+    return ReplyKeyboardMarkup([
+        ["➕ إضافة محتوى"],
+        ["✏️ تعديل منشور", "🗑️ حذف منشور"],
+        ["📋 عرض المنشورات", "📣 تعديل الشريط العاجل"],
+        ["📊 تحديث الإحصاءات"],
+    ], resize_keyboard=True)
+
+def type_kb(action="add"):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📰 خبر",      callback_data=f"{action}_news"),
+         InlineKeyboardButton("🎙️ بودكاست",  callback_data=f"{action}_podcast")],
+        [InlineKeyboardButton("🎬 فيديو",    callback_data=f"{action}_video"),
+         InlineKeyboardButton("📷 صور",      callback_data=f"{action}_photo")],
+        [InlineKeyboardButton("❌ إلغاء",    callback_data="cancel")],
+    ])
+
+def skip_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip")]])
+
+def items_kb(items, prefix):
+    rows = []
+    for item in items[-12:]:
+        label = f"{item.get('title','—')[:40]}"
+        rows.append([InlineKeyboardButton(label, callback_data=f"{prefix}_{item.get('id','')}")])
+    rows.append([InlineKeyboardButton("❌ إلغاء", callback_data="cancel")])
+    return InlineKeyboardMarkup(rows)
+
+def fields_kb(item_type, item_id):
+    common = [
+        [InlineKeyboardButton("📝 العنوان",   callback_data=f"ef_title_{item_id}"),
+         InlineKeyboardButton("📄 الوصف",     callback_data=f"ef_description_{item_id}")],
+        [InlineKeyboardButton("🖼️ الصورة",   callback_data=f"ef_picture_{item_id}"),
+         InlineKeyboardButton("👤 الكاتب",    callback_data=f"ef_author_{item_id}")],
+    ]
+    if item_type == "podcast":
+        common.append([InlineKeyboardButton("🎧 رابط الصوت",  callback_data=f"ef_audio_{item_id}"),
+                       InlineKeyboardButton("⏱️ المدة",       callback_data=f"ef_duration_{item_id}")])
+    elif item_type == "video":
+        common.append([InlineKeyboardButton("🎬 رابط الفيديو", callback_data=f"ef_video_{item_id}"),
+                       InlineKeyboardButton("⏱️ المدة",        callback_data=f"ef_duration_{item_id}")])
+    elif item_type == "news":
+        common.append([InlineKeyboardButton("📰 محتوى المقال", callback_data=f"ef_content_{item_id}")])
+    common.append([InlineKeyboardButton("⭐ تمييز (featured)", callback_data=f"ef_featured_{item_id}")])
+    common.append([InlineKeyboardButton("❌ إلغاء", callback_data="cancel")])
+    return InlineKeyboardMarkup(common)
+
+def confirm_kb(action_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ تأكيد", callback_data=f"confirm_{action_id}"),
+        InlineKeyboardButton("❌ إلغاء", callback_data="cancel"),
+    ]])
+
+# ── AUTH ───────────────────────────────────────────────────────────────────────
+def is_admin(update):
+    return update.effective_user.id in ADMIN_IDS
+
+# ── /START ─────────────────────────────────────────────────────────────────────
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update): return
+    await update.message.reply_text(
+        "🎙️ *مرحباً بك في بوت نادي الإعلام والتواصل!*\n\n"
+        "يمكنك من هنا التحكم الكامل في موقع النادي:\n"
+        "• ➕ إضافة أخبار، بودكاست، فيديوهات، صور\n"
+        "• ✏️ تعديل أي منشور\n"
+        "• 🗑️ حذف منشور\n"
+        "• 📣 تعديل شريط الأخبار العاجلة\n"
+        "• 📊 تحديث الإحصاءات\n\n"
+        "اختر من القائمة 👇",
+        parse_mode="Markdown", reply_markup=main_kb()
+    )
+    return MENU
+
+# ── MENU HANDLER ───────────────────────────────────────────────────────────────
+async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update): return
+    text = update.message.text
+
+    if text == "➕ إضافة محتوى":
+        await update.message.reply_text("📂 اختر نوع المحتوى:", reply_markup=type_kb("add"))
+        return ADD_TYPE
+
+    elif text == "✏️ تعديل منشور":
+        await update.message.reply_text("✏️ اختر نوع المنشور للتعديل:", reply_markup=type_kb("et"))
+        return EDIT_TYPE_SELECT
+
+    elif text == "🗑️ حذف منشور":
+        await update.message.reply_text("🗑️ اختر نوع المنشور للحذف:", reply_markup=type_kb("dt"))
+        return DEL_TYPE_SELECT
+
+    elif text == "📋 عرض المنشورات":
+        data, _ = load_json()
+        lines = []
+        for t, key in [("📰","news"),("🎙️","podcasts"),("🎬","videos"),("📷","photos")]:
+            for item in data.get(key,[]):
+                lines.append(f"{t} *{item.get('title','—')[:45]}* `{item.get('id','')}`")
+        if not lines:
+            await update.message.reply_text("📭 لا توجد منشورات بعد.", reply_markup=main_kb())
+        else:
+            msg = "📋 *كل المنشورات:*\n\n" + "\n".join(lines[-20:])
+            await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_kb())
+        return MENU
+
+    elif text == "📣 تعديل الشريط العاجل":
+        data, _ = load_json()
+        current = "\n".join(f"• {t}" for t in data.get("ticker",[]))
+        await update.message.reply_text(
+            f"📣 *الشريط الحالي:*\n{current or '(فارغ)'}\n\n"
+            "أرسل السطور الجديدة للشريط (كل سطر = عنوان واحد).\n"
+            "أو أرسل /skip للإلغاء.",
+            parse_mode="Markdown"
+        )
+        return TICKER_ACTION
+
+    elif text == "📊 تحديث الإحصاءات":
+        data, _ = load_json()
+        stats = data.get("stats",{})
+        await update.message.reply_text(
+            f"📊 *الإحصاءات الحالية:*\n"
+            f"• الأعضاء: {stats.get('members',0)}\n"
+            f"• الحلقات: {stats.get('episodes',0)}\n"
+            f"• المقالات: {stats.get('posts',0)}\n\n"
+            "أرسل القيمة الجديدة للأعضاء (مثال: `25`):",
+            parse_mode="Markdown"
+        )
+        ctx.user_data["stats_field"] = "members"
+        return STATS_FIELD
+
+    return MENU
+
+# ── ADD FLOW ───────────────────────────────────────────────────────────────────
+async def add_type_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    t = q.data.replace("add_", "")
+    ctx.user_data["new"] = {"type": t, "id": make_id(), "date": now_date()}
+    labels = {"news":"📰 خبر","podcast":"🎙️ بودكاست","video":"🎬 فيديو","photo":"📷 صور"}
+    await q.edit_message_text(f"✅ النوع: *{labels[t]}*\n\n📝 أرسل *العنوان:*", parse_mode="Markdown")
+    return ADD_TITLE
+
+async def add_title(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["new"]["title"] = update.message.text.strip()
+    await update.message.reply_text("📄 أرسل *الوصف المختصر:*", parse_mode="Markdown")
+    return ADD_DESC
+
+async def add_desc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["new"]["description"] = update.message.text.strip()
+    await update.message.reply_text("🖼️ أرسل *صورة* للمنشور أو تخطّى:", parse_mode="Markdown", reply_markup=skip_kb())
+    return ADD_PICTURE
+
+async def add_picture_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["new"]["picture"] = ""
+    return await _ask_author(update, ctx)
+
+async def add_picture_receive(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    photo = update.message.photo[-1]
+    f = await photo.get_file()
+    img = await f.download_as_bytearray()
+    fname = f"{make_id()}.jpg"
+    try:
+        url = gh_upload_img(bytes(img), fname)
+        ctx.user_data["new"]["picture"] = url
+        await update.message.reply_text(f"✅ رُفعت الصورة.")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ فشل رفع الصورة: {e}")
+        ctx.user_data["new"]["picture"] = ""
+    return await _ask_author(update, ctx)
+
+async def _ask_author(update, ctx):
+    is_cb = update.callback_query is not None
+    reply = update.callback_query.message if is_cb else update.message
+    await reply.reply_text("👤 أرسل *اسم الكاتب/المقدم* أو تخطّى:", parse_mode="Markdown", reply_markup=skip_kb())
+    return ADD_AUTHOR
+
+async def add_author_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["new"]["author"] = "نادي الإعلام"
+    return await _ask_extra(update, ctx)
+
+async def add_author_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["new"]["author"] = update.message.text.strip()
+    return await _ask_extra(update, ctx)
+
+async def _ask_extra(update, ctx):
+    t = ctx.user_data["new"]["type"]
+    is_cb = update.callback_query is not None
+    reply = update.callback_query.message if is_cb else update.message
+    prompts = {
+        "news":    "📰 أرسل *نص المقال الكامل* أو تخطّى:",
+        "podcast": "🎧 أرسل *رابط الصوت* (SoundCloud/Spotify) أو تخطّى:",
+        "video":   "🎬 أرسل *رابط الفيديو* (YouTube/Drive) أو تخطّى:",
+        "photo":   "📷 أرسل *وصفاً إضافياً للألبوم* أو تخطّى:",
+    }
+    await reply.reply_text(prompts[t], parse_mode="Markdown", reply_markup=skip_kb())
+    return ADD_EXTRA
+
+async def add_extra_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    return await _finalize_add(update, ctx)
+
+async def add_extra_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = ctx.user_data["new"]["type"]
+    val = update.message.text.strip()
+    if t == "news":    ctx.user_data["new"]["content"] = val
+    elif t == "podcast": ctx.user_data["new"]["audio"]  = val
+    elif t == "video":   ctx.user_data["new"]["video"]  = val
+    else:                ctx.user_data["new"]["content"] = val
+    return await _finalize_add(update, ctx)
+
+async def _finalize_add(update, ctx):
+    n = ctx.user_data["new"]
+    is_cb = update.callback_query is not None
+    reply = update.callback_query.message if is_cb else update.message
+    summary = (
+        f"📋 *ملخص المنشور:*\n\n"
+        f"النوع: `{n['type']}`\n"
+        f"العنوان: *{n['title']}*\n"
+        f"الوصف: {n['description']}\n"
+        f"الكاتب: {n.get('author','—')}\n"
+        f"الصورة: `{n.get('picture','لا توجد')[:60]}`\n\n"
+        f"هل تريد النشر؟"
+    )
+    await reply.reply_text(summary, parse_mode="Markdown", reply_markup=confirm_kb(n["id"]))
+    return ADD_CONFIRM
+
+async def add_confirm_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    n = ctx.user_data.get("new", {})
+    try:
+        data, sha = load_json()
+        t = n["type"]
+        key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+        key = key_map[t]
+        # Add episode number for podcasts
+        if t == "podcast":
+            n["episode"] = len(data.get("podcasts",[])) + 1
+        data.setdefault(key, []).append(n)
+        data = update_stats(data)
+        save_json(data, sha, f"✨ منشور جديد: {n['title']}")
+        await q.edit_message_text(
+            f"🚀 *تم النشر بنجاح!*\n\n*{n['title']}*\n\nسيظهر على الموقع خلال دقيقة.",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        await q.edit_message_text(f"❌ خطأ: {e}")
+    ctx.user_data.clear()
+    return ConversationHandler.END
+
+# ── EDIT FLOW ──────────────────────────────────────────────────────────────────
+async def edit_type_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    t = q.data.replace("et_", "")
+    ctx.user_data["edit_type"] = t
+    key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+    data, _ = load_json()
+    items = data.get(key_map[t], [])
+    if not items:
+        await q.edit_message_text("❌ لا توجد عناصر في هذا القسم.")
+        return ConversationHandler.END
+    labels = {"news":"📰","podcast":"🎙️","video":"🎬","photo":"📷"}
+    await q.edit_message_text(
+        f"{labels[t]} اختر المنشور للتعديل:",
+        reply_markup=items_kb(items, "ei")
+    )
+    return EDIT_ITEM_SELECT
+
+async def edit_item_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    item_id = q.data.replace("ei_", "")
+    ctx.user_data["edit_id"] = item_id
+    t = ctx.user_data["edit_type"]
+    data, _ = load_json()
+    key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+    item = next((i for i in data.get(key_map[t],[]) if i.get("id")==item_id), None)
+    if not item:
+        await q.edit_message_text("⚠️ لم يُعثر على المنشور."); return ConversationHandler.END
+    await q.edit_message_text(
+        f"✏️ *{item['title']}*\n\nاختر الحقل للتعديل:",
+        parse_mode="Markdown",
+        reply_markup=fields_kb(t, item_id)
+    )
+    return EDIT_FIELD_SELECT
+
+async def edit_field_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    parts = q.data.split("_", 2)  # ef_FIELD_ID
+    field = parts[1]
+    item_id = parts[2]
+    ctx.user_data["edit_field"] = field
+    ctx.user_data["edit_id"] = item_id
+    field_labels = {
+        "title":"العنوان","description":"الوصف","picture":"الصورة (أرسل صورة أو رابط)",
+        "author":"الكاتب","content":"نص المقال","audio":"رابط الصوت",
+        "video":"رابط الفيديو","duration":"المدة","featured":"مميز؟ (true/false)"
+    }
+    if field == "picture":
+        await q.edit_message_text(f"✏️ أرسل *صورة جديدة* أو أرسل رابط URL مباشرة:", parse_mode="Markdown")
+    else:
+        await q.edit_message_text(f"✏️ أرسل القيمة الجديدة لـ *{field_labels.get(field, field)}*:", parse_mode="Markdown")
+    return EDIT_VALUE
+
+async def edit_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    field   = ctx.user_data.get("edit_field")
+    item_id = ctx.user_data.get("edit_id")
+    t       = ctx.user_data.get("edit_type")
+    key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+    key = key_map.get(t, "news")
+
+    if update.message.photo and field == "picture":
+        photo = update.message.photo[-1]
+        f = await photo.get_file()
+        img = await f.download_as_bytearray()
+        fname = f"{make_id()}.jpg"
+        try:
+            new_val = gh_upload_img(bytes(img), fname)
+        except Exception as e:
+            await update.message.reply_text(f"❌ فشل رفع الصورة: {e}", reply_markup=main_kb())
+            return ConversationHandler.END
+    else:
+        raw = update.message.text.strip()
+        new_val = True if raw.lower() == "true" else (False if raw.lower() == "false" else raw)
+
+    try:
+        data, sha = load_json()
+        item = next((i for i in data.get(key,[]) if i.get("id")==item_id), None)
+        if not item:
+            await update.message.reply_text("⚠️ لم يُعثر على المنشور.", reply_markup=main_kb())
+            return ConversationHandler.END
+        old_val = item.get(field, "—")
+        item[field] = new_val
+        save_json(data, sha, f"✏️ تعديل {field}: {item['title']}")
+        await update.message.reply_text(
+            f"✅ *تم التعديل!*\n\nالحقل: `{field}`\nمن: `{str(old_val)[:50]}`\nإلى: `{str(new_val)[:50]}`",
+            parse_mode="Markdown", reply_markup=main_kb()
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطأ: {e}", reply_markup=main_kb())
+    ctx.user_data.clear()
+    return ConversationHandler.END
+
+# ── DELETE FLOW ────────────────────────────────────────────────────────────────
+async def del_type_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    t = q.data.replace("dt_", "")
+    ctx.user_data["del_type"] = t
+    key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+    data, _ = load_json()
+    items = data.get(key_map[t], [])
+    if not items:
+        await q.edit_message_text("❌ لا توجد عناصر."); return ConversationHandler.END
+    await q.edit_message_text("🗑️ اختر المنشور للحذف:", reply_markup=items_kb(items, "di"))
+    return DEL_ITEM_SELECT
+
+async def del_item_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if q.data == "cancel": await q.edit_message_text("❌ إلغاء."); return ConversationHandler.END
+    item_id = q.data.replace("di_", "")
+    t = ctx.user_data.get("del_type", "news")
+    key_map = {"news":"news","podcast":"podcasts","video":"videos","photo":"photos"}
+    key = key_map[t]
+    try:
+        data, sha = load_json()
+        item = next((i for i in data.get(key,[]) if i.get("id")==item_id), None)
+        if not item:
+            await q.edit_message_text("⚠️ لم يُعثر على المنشور."); return ConversationHandler.END
+        data[key] = [i for i in data[key] if i.get("id") != item_id]
+        data = update_stats(data)
+        save_json(data, sha, f"🗑️ حذف: {item['title']}")
+        await q.edit_message_text(f"🗑️ *تم الحذف:*\n_{item['title']}_", parse_mode="Markdown")
+    except Exception as e:
+        await q.edit_message_text(f"❌ خطأ: {e}")
+    return ConversationHandler.END
+
+# ── TICKER ─────────────────────────────────────────────────────────────────────
+async def ticker_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.message.text == "/skip":
+        await update.message.reply_text("❌ إلغاء.", reply_markup=main_kb())
+        return ConversationHandler.END
+    lines = [l.strip() for l in update.message.text.strip().splitlines() if l.strip()]
+    try:
+        data, sha = load_json()
+        data["ticker"] = lines
+        save_json(data, sha, "📣 تحديث الشريط العاجل")
+        preview = "\n".join(f"• {l}" for l in lines)
+        await update.message.reply_text(
+            f"✅ *تم تحديث الشريط!*\n\n{preview}",
+            parse_mode="Markdown", reply_markup=main_kb()
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطأ: {e}", reply_markup=main_kb())
+    return ConversationHandler.END
+
+# ── STATS ──────────────────────────────────────────────────────────────────────
+async def stats_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        val = int(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("⚠️ أرسل رقماً صحيحاً.")
+        return STATS_FIELD
+    field = ctx.user_data.get("stats_field", "members")
+    ctx.user_data[f"stats_{field}"] = val
+    next_fields = {"members": ("episodes", "عدد حلقات البودكاست"), "episodes": ("posts", "عدد المقالات")}
+    if field in next_fields:
+        nf, label = next_fields[field]
+        ctx.user_data["stats_field"] = nf
+        await update.message.reply_text(f"✅ تم. أرسل *{label}*:", parse_mode="Markdown")
+        return STATS_FIELD
+    # Save all
+    try:
+        data, sha = load_json()
+        data.setdefault("stats", {})
+        data["stats"]["members"]  = ctx.user_data.get("stats_members", data["stats"].get("members", 0))
+        data["stats"]["episodes"] = ctx.user_data.get("stats_episodes", data["stats"].get("episodes", 0))
+        data["stats"]["posts"]    = val
+        save_json(data, sha, "📊 تحديث الإحصاءات")
+        await update.message.reply_text(
+            f"✅ *تم تحديث الإحصاءات!*\n"
+            f"• الأعضاء: {data['stats']['members']}\n"
+            f"• الحلقات: {data['stats']['episodes']}\n"
+            f"• المقالات: {data['stats']['posts']}",
+            parse_mode="Markdown", reply_markup=main_kb()
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطأ: {e}", reply_markup=main_kb())
+    ctx.user_data.clear()
+    return ConversationHandler.END
+
+# ── CANCEL ─────────────────────────────────────────────────────────────────────
+async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.clear()
+    await update.message.reply_text("❌ إلغاء.", reply_markup=main_kb())
+    return ConversationHandler.END
+
+async def unknown(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if is_admin(update):
+        await update.message.reply_text("❓ استخدم القائمة.", reply_markup=main_kb())
+
+# ── MAIN ───────────────────────────────────────────────────────────────────────
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("start", cmd_start),
+            MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler),
+        ],
+        states={
+            MENU:              [MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler)],
+            ADD_TYPE:          [CallbackQueryHandler(add_type_cb)],
+            ADD_TITLE:         [MessageHandler(filters.TEXT & ~filters.COMMAND, add_title)],
+            ADD_DESC:          [MessageHandler(filters.TEXT & ~filters.COMMAND, add_desc)],
+            ADD_PICTURE:       [CallbackQueryHandler(add_picture_skip, pattern="^skip$"),
+                                MessageHandler(filters.PHOTO, add_picture_receive),
+                                MessageHandler(filters.TEXT & ~filters.COMMAND, add_picture_skip)],
+            ADD_AUTHOR:        [CallbackQueryHandler(add_author_skip, pattern="^skip$"),
+                                MessageHandler(filters.TEXT & ~filters.COMMAND, add_author_text)],
+            ADD_EXTRA:         [CallbackQueryHandler(add_extra_skip, pattern="^skip$"),
+                                MessageHandler(filters.TEXT & ~filters.COMMAND, add_extra_text)],
+            ADD_CONFIRM:       [CallbackQueryHandler(add_confirm_cb)],
+            EDIT_TYPE_SELECT:  [CallbackQueryHandler(edit_type_cb)],
+            EDIT_ITEM_SELECT:  [CallbackQueryHandler(edit_item_cb)],
+            EDIT_FIELD_SELECT: [CallbackQueryHandler(edit_field_cb)],
+            EDIT_VALUE:        [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_value),
+                                MessageHandler(filters.PHOTO, edit_value)],
+            DEL_TYPE_SELECT:   [CallbackQueryHandler(del_type_cb)],
+            DEL_ITEM_SELECT:   [CallbackQueryHandler(del_item_cb)],
+            TICKER_ACTION:     [MessageHandler(filters.TEXT & ~filters.COMMAND, ticker_action)],
+            STATS_FIELD:       [MessageHandler(filters.TEXT & ~filters.COMMAND, stats_field)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    )
+
+    app.add_handler(conv)
+    app.add_handler(MessageHandler(filters.ALL, unknown))
+    log.info("🤖 ATMC Bot v2 running!")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
